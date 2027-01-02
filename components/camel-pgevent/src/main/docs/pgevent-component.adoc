@@ -9,74 +9,163 @@
 :component-header: Both producer and consumer are supported
 :category: database
 
-This is a component for Apache Camel that allows for
-Producing/Consuming PostgreSQL notifications with the LISTEN/NOTIFY
-commands. It needs PostgreSQL 9.0 or newer, as the producer calls `pg_notify`.
+Send and receive small messages with PostgreSQL, without a message broker. It uses the commands https://www.postgresql.org/docs/current/sql-notify.html[NOTIFY and LISTEN].
 
 include::partial$component-facts.adoc[]
 
-[summary="pgevent://host:port/database/channel or with the datasource option; default port 5432 and host localhost; tables of options and headers",summary-hash=c588c0b5]
-== URI format
+[summary="pgevent:localhost:5432/postgres/orders as producer and consumer of the channel orders",summary-hash=a5279e56]
+== [[_usage]][[_listening_and_notifying]]Example
 
-The pgevent component uses the following two styles of endpoint URI
-notation:
+The first route sends a message to the channel `orders`, and the second one gets it:
 
--------------------------------------------------
-pgevent://host:port/database/channel[?parameters]
-pgevent:///database/channel?datasource=#myDataSource[&parameters]
--------------------------------------------------
+[tabs]
+====
+Java::
++
+[source,java]
+----
+from("platform-http:/order/{id}")
+    .setBody(simple("${header.id}"))
+    .to("pgevent:localhost:5432/postgres/orders?user={{pg.user}}"
+        + "&pass={{pg.password}}");
 
-include::partial$component-options-links.adoc[]
+from("pgevent:localhost:5432/postgres/orders?user={{pg.user}}"
+    + "&pass={{pg.password}}")
+    .log("New order: ${body}");
+----
 
-The port can be left out (`pgevent://host/database/channel`) and is then 5432.
-With only the database and the channel (`pgevent:database/channel`), the host is localhost and the port 5432.
-With the `datasource` option, the connection comes from the data source, and the host and port are not used.
+XML::
++
+[source,xml]
+----
+<routes>
+  <route>
+    <from uri="platform-http:/order/{id}"/>
+    <setBody>
+      <simple>${header.id}</simple>
+    </setBody>
+    <to uri="pgevent:localhost:5432/postgres/orders?user={{pg.user}}&amp;
+             pass={{pg.password}}"/>
+  </route>
+  <route>
+    <from uri="pgevent:localhost:5432/postgres/orders?user={{pg.user}}&amp;
+               pass={{pg.password}}"/>
+    <log message="New order: ${body}"/>
+  </route>
+</routes>
+----
 
-[summary="LISTEN and NOTIFY routes, and a common problem connecting through a DataSource",summary-hash=e3b0c442]
-== Usage
-
-[summary="Consumer LISTENs and the body is the notification payload; producer NOTIFYs the body; YAML routes with user and pass",summary-hash=b245e5c2]
-=== Listening and notifying
-
-The consumer listens on a channel (`LISTEN`), and the message body is the payload of each notification.
-The producer sends the message body as the payload of a notification on the channel (`NOTIFY`):
-
+YAML::
++
 [source,yaml]
 ----
 - route:
     from:
-      uri: pgevent://localhost:5432/mydb/orders
-      parameters:
-        user: postgres
-        pass: "{{pg.password}}"
-      steps:
-        - log:
-            message: "Notification on channel orders: ${body}"
-- route:
-    from:
-      uri: timer:notify
-      parameters:
-        period: 5000
+      uri: platform-http:/order/{id}
       steps:
         - setBody:
             expression:
               simple:
-                expression: "new order at ${date:now:HH:mm:ss}"
+                expression: "${header.id}"
         - to:
-            uri: pgevent://localhost:5432/mydb/orders
+            uri: pgevent:localhost:5432/postgres/orders
             parameters:
-              user: postgres
+              user: "{{pg.user}}"
               pass: "{{pg.password}}"
+
+- route:
+    from:
+      uri: pgevent:localhost:5432/postgres/orders
+      parameters:
+        user: "{{pg.user}}"
+        pass: "{{pg.password}}"
+      steps:
+        - log:
+            message: "New order: ${body}"
+----
+====
+
+[source,properties]
+----
+pg.user = test
+pg.password = test
 ----
 
-[summary="Known connection problem: the PostgreSQL JDBC driver does not work with a DataSource, use pgjdbc-ng",summary-hash=e3b0c442]
-=== Common problems
+[source,bash]
+----
+camel infra run postgres --background
+curl http://localhost:8080/order/4711
+----
 
-[summary="The PostgreSQL driver (jdbc:postgresql:) does not work with a DataSource; use the pgjdbc-ng driver (jdbc:pgsql:) instead",summary-hash=1ac9de0b]
-==== Unable to connect to PostgreSQL database using DataSource
-Using the driver provided by PostgreSQL itself (`jdbc:postgresql:/...`) when using a DataSource to connect to a PostgreSQL database does not work.
+* `postgres` is the database, and `orders` is the channel. You do not have to create the channel
+* Every application that listens gets the message. Small and large letters in the name of the channel are different
 
-Please use the pgjdbc-ng driver (`jdbc:pgsql:/...`) instead.
+[summary="A trigger with pg_notify sends the id of each new row to the channel",summary-hash=3b101184]
+== Hear About Changes of a Table
+
+The database itself can send the message, whoever changes the table:
+
+[source,sql]
+----
+CREATE FUNCTION order_changed() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_notify('orders', NEW.id::text);
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER order_changed AFTER INSERT OR UPDATE ON orders
+  FOR EACH ROW EXECUTE FUNCTION order_changed();
+----
+
+The route gets the id after the commit, and can then read the row with xref:sql-component.adoc[SQL].
+
+[summary="No storage: messages while the application is down are lost; 8000 bytes; reconnectDelay; pg-replication-slot and debezium as alternatives",summary-hash=13bc29ef]
+== What It Cannot Do
+
+CAUTION: PostgreSQL does not keep the messages. What comes while your application is not connected is lost.
+
+* So use it as a sign that there is something to do, and look into the table at the start too
+* To get every change, also later, use xref:pg-replication-slot-component.adoc[PostgreSQL Replication Slot] or xref:debezium-postgres-component.adoc[Debezium]
+* A message can have up to 8,000 bytes. Send an id, and not the whole order
+* When the connection is lost, Camel connects again by itself, after one second and then every 5 seconds (`reconnectDelay`)
+* When your route fails, the message does not come again
+
+[summary="datasource=#name needs the driver pgjdbc-ng: com.impossibl.postgres.jdbc.PGDataSource; Cannot obtain PGConnection",summary-hash=f561a549]
+== [[_common_problems]][[_unable_to_connect_to_postgresql_database_using_datasource]]With a DataSource
+
+With `datasource`, the address is only `pgevent:///postgres/orders?datasource=#eventDb`. It must be one of the driver `pgjdbc-ng`, which comes with this component:
+
+[source,properties]
+----
+camel.beans.eventDb = #class:com.impossibl.postgres.jdbc.PGDataSource
+camel.beans.eventDb.serverName = localhost
+camel.beans.eventDb.databaseName = postgres
+camel.beans.eventDb.user = test
+camel.beans.eventDb.password = test
+----
+
+The usual driver of PostgreSQL does not work here. The route then does not start, with `Cannot obtain PGConnection`. This is also so for the `DataSource` that Spring Boot or Quarkus makes for `jdbc:postgresql`.
+
+[discrete]
+== The exact rules
+
+The rest of the page is for looking up.
+
+[summary="Default host and port; channel names for the consumer; workerPoolCoreSize",summary-hash=b947b7b2]
+== Address and Threads
+
+* Without a host, it is `localhost`, and without a port, 5432. So `pgevent:postgres/orders` is the same as in the example
+* For `from`, the name of the channel can only have letters, digits and underscores, and does not begin with a digit
+* One thread handles the messages, so they stay in order. `workerPoolCoreSize` sets more
+
+[summary="pgevent:host:port/database/channel with options; the tables of component and endpoint options and headers",summary-hash=e0312f98]
+== URI format
+
+----
+pgevent:host:port/database/channel[?options]
+----
+
+include::partial$component-options-links.adoc[]
 
 // component options: START
 include::partial$component-configure-options.adoc[]
